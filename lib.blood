@@ -1,0 +1,235 @@
+namespace jumpresetindicator
+
+// Tells how early or late your jump came after being hit. Written new in Blood after the
+// behaviour of sootysplash/jump-reset (Apache-2.0).
+
+priv const BOX_WIDTH: f32 = 80.0f32
+priv const BOX_HEIGHT: f32 = 20.0f32
+/// How long after a jump the result stays.
+pub const SHOWN_NS: u64 = 2_500_000_000u64
+priv const NEVER: i64 = -1_000_000i64
+
+/// The options. Colours are `0xRRGGBBAA`.
+@derive(Copy)
+pub struct Config {
+    pub enabled: bool
+    pub background: bool
+    /// Widest distance between hit and jump, in ticks, that is still told.
+    pub ticks: i64
+    /// Where the box stands, as a percentage of the free width and height.
+    pub x: f32
+    pub y: f32
+    pub scale: f32
+    pub text_color: u32
+    pub background_color: u32
+}
+
+/// What the client keeps.
+pub struct State {
+    pub cfg: Config
+    /// Client ticks so far; a paused game does not count.
+    pub tick: i64
+    pub hit_tick: i64
+    pub jump_tick: i64
+    pub jump_ns: u64
+    /// On the ground at the end of the last tick.
+    pub grounded: bool
+    /// The last damage event read.
+    pub damage_seq: u64
+    /// The number `text` shows: ticks late (below 0 early), `i64::MIN` for no jump.
+    pub shown: i64
+    pub text: str
+    pub width: f32
+}
+
+priv fn defaults() -> Config {
+    Config { enabled: true, background: false, ticks: 10i64, x: 50.0f32, y: 60.0f32, scale: 1.0f32, text_color: 0xFFFF_FFFFu32, background_color: 0x0000_0032u32 }
+}
+
+priv fn new_state() -> State {
+    State { cfg: defaults(), tick: 0i64, hit_tick: NEVER, jump_tick: NEVER, jump_ns: 0u64, grounded: false, damage_seq: 0u64, shown: 0i64, text: "", width: 0.0f32 }
+}
+
+priv fn fresh() -> std.Box<State> {
+    std.Box.new<State>(new_state())
+}
+
+/// The settings screen. Colours are typed as `#AARRGGBB`, upstream's order.
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.for_mod("jumpresetindicator")
+    content.CfgSchema.add(mut s, content.CfgField.flag("enabled", true))
+    content.CfgSchema.add(mut s, content.CfgField.flag("background", false))
+    content.CfgSchema.add(mut s, content.CfgField.int("ticks", 1i64, 100i64, 10i64))
+    content.CfgSchema.add(mut s, content.CfgField.float("x", 0.0f64, 100.0f64, 50.0f64))
+    content.CfgSchema.add(mut s, content.CfgField.float("y", 0.0f64, 100.0f64, 60.0f64))
+    content.CfgSchema.add(mut s, content.CfgField.float("scale", 0.2f64, 5.0f64, 1.0f64))
+    content.CfgSchema.add(mut s, content.CfgField.text("textColor", "#FFFFFFFF"))
+    content.CfgSchema.add(mut s, content.CfgField.text("backgroundColor", "#32000000"))
+    s
+}
+
+/// `#AARRGGBB` or `#RRGGBB` as `0xRRGGBBAA`, `fallback` for anything else.
+pub fn parse_color(text: str, fallback: u32) -> u32 {
+    let raw: [u8] = text
+    let at: u64 = if raw.len() > 0u64 && raw[0u64] == 35u8 { 1u64 } else { 0u64 }
+    let digits: u64 = raw.len() - at
+    if digits != 6u64 && digits != 8u64 {
+        return fallback
+    }
+    let value: u32 = 0u32
+    for i in at..raw.len() {
+        let c: u8 = raw[i]
+        let digit: u8 = if c >= 48u8 && c <= 57u8 {
+            c - 48u8
+        } else if c >= 65u8 && c <= 70u8 {
+            c - 55u8
+        } else if c >= 97u8 && c <= 102u8 {
+            c - 87u8
+        } else {
+            return fallback
+        }
+        value = (value << 4u32) | digit.to_u32()
+    }
+    let alpha: u32 = if digits == 8u64 { value >> 24u32 } else { 0xFFu32 }
+    ((value & 0xFF_FFFFu32) << 8u32) | alpha
+}
+
+priv fn read_config() -> Config needs { marrow.Save } {
+    Config {
+        enabled: marrow.cfg_bool("enabled", true)
+        background: marrow.cfg_bool("background", false)
+        ticks: std.f32.clamp(marrow.cfg_f32("ticks", 10.0f32), 1.0f32, 100.0f32).to_i64()
+        x: std.f32.clamp(marrow.cfg_f32("x", 50.0f32), 0.0f32, 100.0f32)
+        y: std.f32.clamp(marrow.cfg_f32("y", 60.0f32), 0.0f32, 100.0f32)
+        scale: std.f32.clamp(marrow.cfg_f32("scale", 1.0f32), 0.2f32, 5.0f32)
+        text_color: parse_color(marrow.Save.cfg_get("textColor", "#FFFFFFFF"), 0xFFFF_FFFFu32)
+        background_color: parse_color(marrow.Save.cfg_get("backgroundColor", "#32000000"), 0x0000_0032u32)
+    }
+}
+
+/// Ticks the jump came after the first tick that could still reset the knockback (`0` is
+/// perfect, below `0` early), or `std.i64.MIN` when there is nothing to tell.
+@budget(max_heap_allocs: 0)
+pub fn result(st: State, now_ns: u64) -> i64 {
+    if st.jump_tick == NEVER || now_ns >= st.jump_ns + SHOWN_NS {
+        return std.i64.MIN
+    }
+    let late: i64 = st.jump_tick - st.hit_tick
+    // Upstream counts its window from the tick before the perfect one.
+    let gap: i64 = if late + 1i64 < 0i64 { -(late + 1i64) } else { late + 1i64 }
+    if gap >= st.cfg.ticks { std.i64.MIN } else { late }
+}
+
+/// Upstream's words.
+pub fn result_text(late: i64) -> str {
+    if late == std.i64.MIN {
+        "No Jump"
+    } else if late == 0i64 {
+        "Perfect!"
+    } else if late > 0i64 {
+        "Late: $late Tick"
+    } else {
+        "Early: ${-late} Tick"
+    }
+}
+
+/// One tick of the player: `hit` when damage arrived, `jumping` with the jump key down.
+@budget(max_heap_allocs: 0)
+pub fn step(mut st: State, hit: bool, jumping: bool, on_ground: bool, rising: bool, now_ns: u64) {
+    st.tick += 1i64
+    if hit {
+        st.hit_tick = st.tick
+    }
+    // A jump leaves the ground upwards with the key down. Knockback alone has no key.
+    if jumping && st.grounded && !on_ground && rising {
+        st.jump_tick = st.tick
+        st.jump_ns = now_ns
+    }
+    st.grounded = on_ground
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<State>>> needs { marrow.Core } {
+    marrow.state_claim_client<std.Box<State>>() { fresh() }
+}
+
+priv fn reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let v: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    v[0u64].cfg = read_config()
+}
+
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    reload()
+}
+
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    reload()
+}
+
+/// Watches for the hit and the jump.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Input } {
+    let .Some(vitals) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else { return }
+    if marrow.Ui.hud_bars() is .Some(bars) && (bars.flags & marrow.HUD_BAR_FLAG_PAUSED) != 0u32 {
+        return
+    }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let v: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    let me: ai.EntityId = marrow.WorldRead.local_player_entity()
+    let events: [marrow.ClientDamageEvent; 16] = [marrow.client_damage_event_empty(); 16]
+    let hit: bool = false
+    while true {
+        let n: u64 = marrow.WorldRead.client_damage_events(v[0u64].damage_seq, mut events).to_u64()
+        for i in 0u64..n {
+            v[0u64].damage_seq = events[i].seq
+            if events[i].kind == marrow.CLIENT_DMG_KIND_DAMAGE_EVENT && events[i].target == me {
+                hit = true
+            }
+        }
+        if n < 16u64 {
+            break
+        }
+    }
+    let jumping: bool = marrow.Input.action_down(marrow.ACTION_JUMP) || marrow.Input.action_just_pressed(marrow.ACTION_JUMP)
+    step(mut v[0u64], hit, jumping, (vitals.flags & marrow.PLAYER_FLAG_ON_GROUND) != 0u32, vitals.vy > 0.0f64, marrow.Core.monotonic_ns())
+}
+
+/// Draws the result after the hotbar.
+pub fn on_hud_phase() needs { marrow.Core, marrow.Ui } {
+    let .Some(ctx) = marrow.Ui.hud_phase_context() else { return }
+    if ctx.phase != marrow.HUD_PHASE_POST_HOTBAR_DECORATIONS {
+        return
+    }
+    if marrow.Ui.hud_bars() is .Some(bars) && (bars.flags & marrow.HUD_BAR_FLAG_HUD_HIDDEN) != 0u32 {
+        return
+    }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let v: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    if !v[0u64].cfg.enabled {
+        return
+    }
+    let late: i64 = result(v[0u64], marrow.Core.monotonic_ns())
+    if v[0u64].text.is_empty() || late != v[0u64].shown {
+        v[0u64].shown = late
+        v[0u64].text = result_text(late)
+        v[0u64].width = marrow.Ui.measure_text(v[0u64].text, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+    }
+    let cfg: Config = v[0u64].cfg
+    let s: f32 = cfg.scale
+    let x: f32 = std.f32.floor((ctx.gui_width.to_f32() - BOX_WIDTH * s) * cfg.x / 100.0f32)
+    let y: f32 = std.f32.floor((ctx.gui_height.to_f32() - BOX_HEIGHT * s) * cfg.y / 100.0f32)
+    if cfg.background {
+        marrow.Ui.surface(marrow.rect(x, y, BOX_WIDTH * s, BOX_HEIGHT * s), marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT, rgba0: cfg.background_color, rgba1: cfg.background_color, radius_px: 0u8, border_half_px: 0u8,
+            uv: (0u16, 0u16, 0u16, 0u16), aux: (0u8, 0u8, 0u8, 0u8), flags: 0u8,
+        })
+    }
+    let text_x: f32 = x + (BOX_WIDTH - v[0u64].width) * s / 2.0f32
+    marrow.Ui.glyph_run("", v[0u64].text, text_x, y + BOX_HEIGHT * s / 3.0f32, 0u8, s, cfg.text_color, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_client<std.Box<State>>()
+}

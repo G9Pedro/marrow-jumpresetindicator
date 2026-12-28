@@ -1,0 +1,189 @@
+namespace jumpresetindicator
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let own: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    assert !ai.EntityId.is_null(own)
+    marrow.sim_set_local_player_entity(s, own)
+    s
+}
+
+priv fn me(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> ai.EntityId {
+    provide { marrow.SimHost(s) } { marrow.WorldRead.local_player_entity() }
+}
+
+priv fn damage(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, target: ai.EntityId) {
+    let ev: marrow.ClientDamageEvent = marrow.client_damage_event_empty()
+    ev.kind = marrow.CLIENT_DMG_KIND_DAMAGE_EVENT
+    ev.target = target
+    let _: u64 = marrow.sim_push_client_damage_event(s, ev)
+}
+
+/// One client tick: on the ground or rising in the air, with the jump key held or not.
+priv fn tick(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, on_ground: bool, jump: bool) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.flags = if on_ground { marrow.PLAYER_FLAG_ON_GROUND } else { 0u32 }
+    v.vy = if on_ground { 0.0f64 } else { 0.33f64 }
+    marrow.sim_set_player_vitals(s, marrow.LOCAL_PLAYER_ID, .Some(v))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.raw_actions = if jump { 1u32 << marrow.ACTION_JUMP } else { 0u32 }
+    })
+    provide { marrow.SimHost(s) } { on_client_tick() }
+}
+
+/// The text a 640 by 360 frame shows, with its place.
+priv fn frame(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> str {
+    let ctx: marrow.HudPhaseContext = marrow.hud_phase_context_empty(marrow.HUD_PHASE_POST_HOTBAR_DECORATIONS)
+    ctx.gui_width = 640i32
+    ctx.gui_height = 360i32
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.hud_phase_ctx = .Some(ctx)
+        st.glyphs.clear()
+        st.surfaces.clear()
+    })
+    provide { marrow.SimHost(s) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, str>(s, |mut st: marrow.SimState| -> str {
+        let out: str = ""
+        for g in st.glyphs {
+            out.push(g.content)
+        }
+        out
+    })
+}
+
+priv fn set(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str, value: str) {
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set(key, value)
+        on_config_reload()
+    }
+}
+
+/// Hit on one tick and a jump `after` ticks later.
+priv fn hit_then_jump(after: u32) -> str {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } { on_init() }
+    tick(s, true, false)
+    damage(s, me(s))
+    if after == 0u32 {
+        tick(s, false, true)
+    } else {
+        tick(s, true, false)
+        for _ in 1u32..after {
+            tick(s, true, false)
+        }
+        tick(s, false, true)
+    }
+    let out: str = frame(s)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    out
+}
+
+/// A jump `before` ticks ahead of the hit.
+priv fn jump_then_hit(before: u32) -> str {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } { on_init() }
+    tick(s, true, false)
+    tick(s, false, true)
+    for _ in 1u32..before {
+        tick(s, false, false)
+    }
+    damage(s, me(s))
+    tick(s, false, false)
+    let out: str = frame(s)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    out
+}
+
+test "a jump in the tick of the hit is perfect and later ones count the real ticks" {
+    assert hit_then_jump(0u32) == "Perfect!"
+    assert hit_then_jump(1u32) == "Late: 1 Tick"
+    assert hit_then_jump(3u32) == "Late: 3 Tick"
+    // Upstream's window of ten counts from the tick before the perfect one.
+    assert hit_then_jump(8u32) == "Late: 8 Tick"
+    assert hit_then_jump(9u32) == "No Jump"
+}
+
+test "a jump before the hit is early by the ticks between" {
+    assert jump_then_hit(1u32) == "Early: 1 Tick"
+    assert jump_then_hit(10u32) == "Early: 10 Tick"
+    assert jump_then_hit(11u32) == "No Jump"
+}
+
+test "knockback without the jump key and a jump key in the air are no jump" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } { on_init() }
+    assert frame(s) == "No Jump"
+    tick(s, true, false)
+    damage(s, me(s))
+    tick(s, false, false)
+    tick(s, false, true)
+    assert frame(s) == "No Jump"
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "a jump with damage to someone else tells nothing" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } { on_init() }
+    tick(s, true, false)
+    let other: ai.EntityId = marrow.sim_add_player(s, 7u32, 0i32, marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 0.0f64 })
+    assert other != me(s)
+    damage(s, other)
+    tick(s, false, true)
+    assert frame(s) == "No Jump"
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "the result goes away two and a half seconds after the jump" {
+    let st: State = new_state()
+    st.hit_tick = 5i64
+    st.jump_tick = 5i64
+    st.jump_ns = 1000u64
+    assert result(st, 1000u64 + SHOWN_NS - 1u64) == 0i64
+    assert result(st, 1000u64 + SHOWN_NS) == std.i64.MIN
+}
+
+test "the box stands relative to the screen and grows with the scale" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } { on_init() }
+    set(s, "background", "true")
+    set(s, "x", "100")
+    set(s, "y", "0")
+    set(s, "scale", "2")
+    let _: str = frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        assert st.surfaces.len() == 1u64
+        assert st.surfaces[0u64].1.x.to_i64() == 480i64
+        assert st.surfaces[0u64].1.w.to_i64() == 160i64
+        assert st.surfaces[0u64].2.rgba0 == 0x0000_0032u32
+    })
+    set(s, "enabled", "false")
+    assert frame(s) == ""
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "colours are read as alpha, red, green, blue" {
+    assert parse_color("#80FF0000", 1u32) == 0xFF00_0080u32
+    assert parse_color("00FF00", 1u32) == 0x00FF_00FFu32
+    assert parse_color("#FFF", 7u32) == 7u32
+    assert parse_color("#GGGGGG", 7u32) == 7u32
+    assert parse_color("", 7u32) == 7u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ticks(mut st: State) {
+    for _ in 0u32..100u32 {
+        step(mut st, false, true, true, false, 0u64)
+        let _: i64 = result(st, 0u64)
+    }
+}
+
+test "watching a tick allocates nothing" {
+    let st: State = new_state()
+    ticks(mut st)
+    assert st.tick == 100i64
+}

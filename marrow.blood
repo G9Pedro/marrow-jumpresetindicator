@@ -1,0 +1,23 @@
+// Unofficial Marrow port of sootysplash/jump-reset (Apache-2.0).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "jumpresetindicator"
+    name: "Jump Reset Indicator (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Says how early or late your jump came after being hit. Unofficial Marrow port of Jump Reset Indicator."
+    side: .Client
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT / Apache-2.0"
+    authors: ["G9Pedro", "Sootysplash (upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-jumpresetindicator"
+    homepage: "https://github.com/G9Pedro/marrow-jumpresetindicator"
+    issues: "https://github.com/G9Pedro/marrow-jumpresetindicator/issues"
+    icon: "assets/jumpresetindicator/icon.png"
+    namespaces: ["jumpresetindicator"]
+    caps: [.WorldRead, .Hud, .Input, .Assets, .Save]
+    hooks: [.Init, .ClientTick, .HudPhase, .ConfigReload, .Shutdown]
+    has_config_screen: true
+    client_config: ["enabled", "background", "ticks", "x", "y", "scale", "textColor", "backgroundColor"]
+    deps: []
+}

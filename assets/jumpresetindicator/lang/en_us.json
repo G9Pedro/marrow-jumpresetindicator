@@ -1,0 +1,19 @@
+{
+  "config.jumpresetindicator.title": "Jump Reset Indicator",
+  "config.jumpresetindicator.enabled": "Enabled",
+  "config.jumpresetindicator.enabled.tooltip": "Show the indicator.",
+  "config.jumpresetindicator.background": "Background",
+  "config.jumpresetindicator.background.tooltip": "A box behind the text.",
+  "config.jumpresetindicator.ticks": "Maximum Early/Late Ticks",
+  "config.jumpresetindicator.ticks.tooltip": "How far apart hit and jump may be.",
+  "config.jumpresetindicator.x": "X Position",
+  "config.jumpresetindicator.x.tooltip": "Percent of the screen width.",
+  "config.jumpresetindicator.y": "Y Position",
+  "config.jumpresetindicator.y.tooltip": "Percent of the screen height.",
+  "config.jumpresetindicator.scale": "Scale",
+  "config.jumpresetindicator.scale.tooltip": "Size of the text.",
+  "config.jumpresetindicator.textColor": "Text Color",
+  "config.jumpresetindicator.textColor.tooltip": "#AARRGGBB",
+  "config.jumpresetindicator.backgroundColor": "Background Color",
+  "config.jumpresetindicator.backgroundColor.tooltip": "#AARRGGBB"
+}
